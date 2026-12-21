@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SmartWork AI – Employee Activity Recognition System</title>
+<style>
+  :root{color-scheme:light;--bg:#eef2f6;--panel:#fff;--ink:#142433;--muted:#566879;--line:#d5dee7;--accent:#1f5fbf;
+    --working:#178a4c;--distracted:#d97706;--away:#737d87;--error:#c62828}
+  @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101a24;--panel:#182533;--ink:#e8eff6;--muted:#9fb0c0;--line:#2c3d4f;--error:#ff8a80}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+  main{max-width:1040px;margin:auto;padding:20px 16px}
+  h1{margin:0;font-size:1.8rem}h2{margin:0 0 12px;font-size:1.05rem}
+  p{margin:6px 0}.muted{color:var(--muted)}
+  .grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;margin-top:16px}
+  @media (max-width:760px){.grid{grid-template-columns:minmax(0,1fr)}}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+  .video{aspect-ratio:1;background:#000;border-radius:8px;overflow:hidden}
+  video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:block}
+  .buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  button{flex:1;min-width:110px;padding:11px;font-family:inherit;font-size:1rem;font-weight:600;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
+  button.alt{background:transparent;color:var(--ink);border-color:var(--line)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+  #status{--c:var(--line);border-left:12px solid var(--c);padding:8px 14px;font-size:2rem;font-weight:700}
+  #message.error{color:var(--error);font-weight:600}
+  .row{display:flex;justify-content:space-between;margin-top:10px}
+  .bar{height:10px;background:var(--line);border-radius:5px;overflow:hidden}
+  .bar i{display:block;height:100%;width:0}
+  #timer{font-size:2.4rem;font-weight:700;font-variant-numeric:tabular-nums}
+  footer{margin-top:16px;font-size:.92rem}
+</style>
+</head>
+<body>
+<main>
+  <h1>SmartWork AI</h1>
+  <p class="muted">Employee Activity Recognition System (educational prototype)</p>
+  <div class="grid">
+    <section>
+      <h2>Live camera</h2>
+      <div class="video"><video id="video" autoplay muted playsinline></video></div>
+      <div class="buttons">
+        <button id="startBtn">Start Camera</button>
+        <button id="stopBtn" class="alt" disabled>Stop Camera</button>
+        <button id="resetBtn" class="alt">Reset Session</button>
+      </div>
+      <p id="message" role="status">Press Start Camera to begin.</p>
+    </section>
+    <section>
+      <h2>Current status</h2>
+      <div id="status" aria-live="polite">Not running</div>
+      <h2 style="margin-top:20px">Live confidence</h2>
+      <div id="confidence"></div>
+    </section>
+    <section>
+      <h2>Session time</h2>
+      <div id="timer">00:00:00</div>
+      <p class="muted">Counts only while the model is classifying.</p>
+    </section>
+    <section>
+      <h2>Activity summary</h2>
+      <div id="summary"></div>
+      <p id="summaryText" class="muted">No activity recorded yet.</p>
+    </section>
+  </div>
+  <footer class="muted">
+    <p><strong>Privacy notice:</strong> Webcam frames are processed locally in your browser. This app does not record, store or upload images. An internet connection is used to download the libraries and model. Only use it with people who know about it and agree.</p>
+    <p><strong>Limitations:</strong> This is a learning project. It can be wrong and must not be used to judge anyone’s productivity or performance.</p>
+  </footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8.5/dist/teachablemachine-image.min.js"></script>
+<script>
+const MODEL_URL = "https://teachablemachine.withgoogle.com/models/E-bPUFqPE/";
+const CLASSES = ["Working", "Distracted", "Away"];
+const $ = id => document.getElementById(id);
+const key = name => name.trim().toLowerCase();
+const match = label => CLASSES.find(c => key(c) === key(label));
+
+// One row (label, percentage, bar) per class, in two places
+for (const box of ["confidence", "summary"]) {
+  $(box).innerHTML = CLASSES.map(c =>
+    `<div class="row"><span>${c}</span><strong id="${box}-${c}-n">0.0%</strong></div>
+     <div class="bar"><i id="${box}-${c}-b" style="background:var(--${key(c)})"></i></div>`).join("");
+}
+function setRow(box, name, percent) {
+  $(`${box}-${name}-n`).textContent = percent.toFixed(1) + "%";
+  $(`${box}-${name}-b`).style.width = percent + "%";
+}
+
+let model = null, stream = null, loopId = null, run = 0, lastTime = null;
+let totals = { Working: 0, Distracted: 0, Away: 0 }; // milliseconds
+
+const canvas = document.createElement("canvas");
+canvas.width = canvas.height = 224;
+const ctx = canvas.getContext("2d");
+
+function showMessage(text, isError = false) {
+  $("message").textContent = text;
+  $("message").className = isError ? "error" : "";
+}
+function setStatus(text, color = "var(--line)") {
+  $("status").textContent = text;
+  $("status").style.setProperty("--c", color);
+}
+
+async function loadModel() {
+  if (model) return;
+  if (!window.tmImage) throw new Error("LIBRARY");
+  const loaded = await tmImage.load(MODEL_URL + "model.json", MODEL_URL + "metadata.json");
+  const labels = loaded.getClassLabels();
+  if (labels.length !== 3 || !labels.every(match)) throw new Error("LABELS:" + labels.join(", "));
+  model = loaded;
+}
+
+function cameraError(err) {
+  const messages = {
+    NotAllowedError: "Camera permission was denied. Allow camera access in your browser’s site settings, then try again.",
+    NotFoundError: "No camera was found. Connect a webcam and try again.",
+    NotReadableError: "The camera could not be opened. Close other apps that are using it, then try again."
+  };
+  return messages[err.name] || "Could not start the camera: " + err.message;
+}
+
+function fail(text) {
+  stop();
+  showMessage(text, true);
+}
+
+async function start() {
+  const myRun = ++run; // lets Stop cancel a start that is still in progress
+  $("startBtn").disabled = true;
+  $("stopBtn").disabled = false;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return fail("Camera access needs HTTPS or http://localhost, in an up-to-date browser.");
+  }
+  try {
+    showMessage("Waiting for camera permission…");
+    const newStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+    if (myRun !== run) return newStream.getTracks().forEach(t => t.stop());
+    stream = newStream;
+    $("video").srcObject = stream;
+    stream.getVideoTracks()[0].onended = () => fail("The camera was disconnected.");
+    await $("video").play();
+  } catch (err) {
+    if (myRun === run) fail(cameraError(err));
+    return;
+  }
+  try {
+    showMessage("Loading your model…");
+    await loadModel();
+  } catch (err) {
+    console.error(err);
+    if (myRun !== run) return;
+    if (err.message.startsWith("LABELS:")) return fail("The model’s classes are " + err.message.slice(7) + ". They must be Working, Distracted and Away.");
+    if (err.message === "LIBRARY") return fail("The AI libraries did not load. Check your connection or ad blocker, then reload the page.");
+    return fail("The model could not be loaded. Check your internet connection and the model link, then try again.");
+  }
+  if (myRun !== run) return;
+  showMessage("Classifying live.");
+  lastTime = null;
+  predictLoop(myRun);
+}
+
+async function predictLoop(myRun) {
+  const video = $("video");
+  try {
+    if (video.videoWidth) {
+      // Centre-crop and mirror, like the Teachable Machine webcam preview
+      const size = Math.min(video.videoWidth, video.videoHeight);
+      ctx.setTransform(-1, 0, 0, 1, 224, 0);
+      ctx.drawImage(video, (video.videoWidth - size) / 2, (video.videoHeight - size) / 2, size, size, 0, 0, 224, 224);
+
+      const results = await model.predict(canvas);
+      if (myRun !== run) return;
+
+      for (const r of results) setRow("confidence", match(r.className), r.probability * 100);
+      const name = match(results.reduce((a, b) => b.probability > a.probability ? b : a).className);
+      setStatus(name, `var(--${key(name)})`);
+
+      const now = performance.now();
+      // Cap gaps so a sleeping computer or paused tab is not counted
+      if (lastTime !== null) totals[name] += Math.min(now - lastTime, 2000);
+      lastTime = now;
+      updateSession();
+    }
+  } catch (err) {
+    console.error(err);
+    if (myRun === run) fail("Prediction failed. Press Start Camera to try again.");
+    return;
+  }
+  if (myRun === run) loopId = setTimeout(() => predictLoop(myRun), 200);
+}
+
+function updateSession() {
+  const total = CLASSES.reduce((sum, c) => sum + totals[c], 0);
+  const s = Math.floor(total / 1000);
+  $("timer").textContent = [s / 3600, (s / 60) % 60, s % 60]
+    .map(n => String(Math.floor(n)).padStart(2, "0")).join(":");
+  const share = c => total ? totals[c] / total * 100 : 0;
+  for (const c of CLASSES) setRow("summary", c, share(c));
+  $("summaryText").textContent = total
+    ? "This session: " + CLASSES.map(c => `${c} ${share(c).toFixed(1)}%`).join(", ") + "."
+    : "No activity recorded yet.";
+}
+
+function stop() {
+  run++;
+  clearTimeout(loopId);
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  $("video").srcObject = null;
+  lastTime = null;
+  $("startBtn").disabled = false;
+  $("stopBtn").disabled = true;
+  setStatus("Not running");
+  for (const c of CLASSES) setRow("confidence", c, 0);
+}
+
+$("startBtn").onclick = start;
+$("stopBtn").onclick = () => { stop(); showMessage("Camera stopped. Your session totals are kept."); };
+$("resetBtn").onclick = () => {
+  totals = { Working: 0, Distracted: 0, Away: 0 };
+  lastTime = null;
+  updateSession();
+};
+window.addEventListener("pagehide", stop);
+</script>
+</body>
+</html>
